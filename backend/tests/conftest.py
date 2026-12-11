@@ -36,6 +36,8 @@ def make_settings(**overrides: Any) -> Settings:
         # see (or spend) a real key. Tests that need "a key" pass a fake one.
         "anthropic_api_key": None,
         "agent_auto_investigate": False,
+        # Same for operator tokens: tests that need approvals configure their own.
+        "operator_tokens": {},
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg]
@@ -43,6 +45,8 @@ def make_settings(**overrides: Any) -> Settings:
 
 BACKEND = Path(__file__).resolve().parents[1]
 TELEMETRY_TABLES = (
+    "audit_log",
+    "remediations",
     "agent_steps",
     "incident_reports",
     "investigations",

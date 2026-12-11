@@ -22,7 +22,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.domain.enums import IncidentSeverity
+from app.domain.enums import IncidentSeverity, RemediationAction
 
 
 class Confidence(StrEnum):
@@ -31,19 +31,11 @@ class Confidence(StrEnum):
     HIGH = "high"
 
 
-class RemediationAction(StrEnum):
-    """Actions the remediation engine (Milestone 5) knows how to execute after approval."""
-
-    RESTART_SERVICE = "restart_service"
-    SCALE_SERVICE = "scale_service"
-    CLEAR_CACHE = "clear_cache"
-    ADJUST_RESOURCES = "adjust_resources"
-    ROLLBACK_DEPLOYMENT = "rollback_deployment"
-
-
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+
+__all__ = ["Confidence", "IncidentReport", "RemediationAction", "grounding_errors"]
 
 Evidence = list[str]
 EVIDENCE_DESC = 'IDs of tool results that support this, e.g. ["E2", "E5"]'

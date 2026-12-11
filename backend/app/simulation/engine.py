@@ -43,8 +43,10 @@ from app.simulation.faults import Fault, FaultType, InvalidFaultError, new_fault
 from app.simulation.topology import (
     BASE_CACHE_HIT_RATE,
     FLEET,
+    RESERVED_DB_CONNECTIONS,
     ServiceKind,
     ServiceSpec,
+    db_connection_capacity,
     dependencies_first,
     index_by_name,
 )
@@ -59,6 +61,16 @@ RESTART_SECONDS = 30
 ROUTINE_DEPLOYS_PER_SERVICE_PER_DAY = 4.0
 ERROR_LOG_SAMPLE_RATE = 0.02  # log ~2% of failed requests, capped per tick
 MAX_ERROR_LOGS_PER_TICK = 4
+
+# Operations (remediation actions, applied by the worker after human approval).
+MAX_REPLICAS = 20
+RESOURCE_STEP = 1.5  # adjust_resources raises CPU and memory limits by 50%...
+MAX_RESOURCE_FACTOR = RESOURCE_STEP**2  # ...at most twice
+CACHE_WARMUP_SECONDS = 60
+CACHE_COLD_PENALTY = 0.5  # hit rate right after a flush, relative to warm
+# Faults whose cause a restart removes (a runaway thread, an eviction storm). Leaks
+# are deliberately absent: a restart frees what leaked, but the bug keeps leaking.
+RESTART_CLEARS = frozenset({FaultType.CPU_SPIKE, FaultType.CACHE_DEGRADATION})
 
 
 # --------------------------------------------------------------------------- outputs
@@ -116,6 +128,17 @@ class TickResult:
 # --------------------------------------------------------------------------- internals
 
 
+class OperationError(ValueError):
+    """An operation that can't be applied to the fleet as it is right now."""
+
+
+@dataclass(frozen=True)
+class OperationResult:
+    action: str
+    service: str
+    effects: list[str]
+
+
 class _Noise:
     """AR(1) noise per (service, signal) key with unit variance, scaled by sigma."""
 
@@ -141,6 +164,18 @@ class _ServiceState:
     leak_pct: float = 0.0
     leaked_conns: float = 0.0
     bad_deploy_previous: tuple[int, int, int] | None = None
+    previous_version: tuple[int, int, int] | None = None  # what a rollback returns to
+    # Rolling restart: instances waiting their turn, the one restarting now, who asked.
+    rollout: list[int] = field(default_factory=list)
+    rollout_active: int | None = None
+    rollout_actor: str = "simulation"
+    resource_factor: float = 1.0  # CPU/memory limits relative to the spec
+    pending_resource_factor: float | None = None  # applied when the rollout completes
+    cold_ticks: int = 0  # cache only: warm-up ticks left after a flush or restart
+
+    @property
+    def rollout_in_progress(self) -> bool:
+        return bool(self.rollout) or self.rollout_active is not None
 
     def healthy_indices(self) -> list[int]:
         return [i for i in range(1, self.desired + 1) if i not in self.restarting]
@@ -211,6 +246,7 @@ class SimulationEngine:
             for s in self.specs.values()
         }
         self._faults: dict[str, Fault] = {}
+        self._warmup_ticks = max(1, CACHE_WARMUP_SECONDS // tick_seconds)
         self._pending_deploys: list[tuple[str, str, str, str, str]] = []
         self._pending_logs: list[tuple[str, str, str]] = []  # (service, level, message)
         self._db_conn_prev = 0
@@ -245,6 +281,7 @@ class SimulationEngine:
             # The regression is only visible in the metrics that follow it.
             st = self._state[service]
             st.bad_deploy_previous = st.version
+            st.previous_version = st.version
             st.version = (st.version[0], st.version[1], st.version[2] + 1)
             self._pending_deploys.append(
                 (
@@ -263,6 +300,192 @@ class SimulationEngine:
             raise KeyError(fault_id)
         self._on_fault_ended(fault, actor)
         return fault
+
+    # ---- operations (remediation) --------------------------------------------------
+    #
+    # The only ways to change the fleet besides faults. They are called by the
+    # remediation executor in the worker, after a human approved the action, and
+    # each re-checks its preconditions against the fleet *as it is now*: an
+    # approval is for a situation, and the situation may have moved on.
+
+    def service_state(self, service: str) -> dict[str, object]:
+        """A snapshot for audit records (before/after an operation)."""
+        st = self._state[service]
+        faults = self._faults_by_service()
+        return {
+            "version": _fmt_version(st.version),
+            "previous_version": _fmt_version(st.previous_version) if st.previous_version else None,
+            "instances_desired": st.desired,
+            "instances_healthy": self._healthy(service, faults),
+            "rollout_in_progress": st.rollout_in_progress,
+            "resource_factor": round(st.resource_factor, 4),
+            "active_faults": sorted(f.value for f in faults.get(service, {})),
+        }
+
+    def desired_instances(self) -> dict[str, int]:
+        return {name: st.desired for name, st in self._state.items()}
+
+    def _spec_or_raise(self, service: str, *kinds: ServiceKind) -> ServiceSpec:
+        spec = self.specs.get(service)
+        if spec is None:
+            raise OperationError(f"unknown service: {service}")
+        if kinds and spec.kind not in kinds:
+            allowed = " or ".join(k.value for k in kinds)
+            raise OperationError(f"{service} is a {spec.kind.value} service; needs {allowed}")
+        return spec
+
+    def restart_service(self, service: str, actor: str) -> OperationResult:
+        """Rolling restart, one instance at a time (maxUnavailable = 1).
+
+        A service that is completely down restarts all instances at once — there
+        is no capacity left to protect. A single-instance service is unavailable
+        for the restart (about RESTART_SECONDS).
+        """
+        spec = self._spec_or_raise(service)
+        st = self._state[service]
+        if st.rollout_in_progress:
+            raise OperationError(f"a rolling restart of {service} is already in progress")
+        outage = [
+            f
+            for f in self._faults.values()
+            if f.service == service and f.type is FaultType.SERVICE_OUTAGE
+        ]
+        if outage:
+            for fault in outage:
+                del self._faults[fault.id]
+            for idx in range(1, st.desired + 1):
+                st.restarting[idx] = self._restart_ticks
+            st.leak_pct = st.leaked_conns = 0.0
+            if spec.kind is ServiceKind.CACHE:
+                st.cold_ticks = self._warmup_ticks
+            self._pending_logs.append(
+                (service, "INFO", f"Restarting all {st.desired} instances (by {actor})")
+            )
+            return OperationResult(
+                "restart_service",
+                service,
+                [
+                    f"service_outage cleared; all {st.desired} instances restarting together "
+                    f"(ready in ~{RESTART_SECONDS}s)"
+                ],
+            )
+        st.rollout = list(range(1, st.desired + 1))
+        st.rollout_actor = actor
+        effects = [
+            f"rolling restart of {st.desired} instance(s), one at a time "
+            f"(~{RESTART_SECONDS * st.desired}s)"
+        ]
+        if st.desired == 1:
+            effects.append(f"single instance: unavailable for ~{RESTART_SECONDS}s")
+        return OperationResult("restart_service", service, effects)
+
+    def scale_service(self, service: str, replicas: int, actor: str) -> OperationResult:
+        spec = self._spec_or_raise(service, ServiceKind.API)
+        st = self._state[service]
+        if not 1 <= replicas <= MAX_REPLICAS:
+            raise OperationError(f"replicas must be between 1 and {MAX_REPLICAS}")
+        if replicas == st.desired:
+            raise OperationError(f"{service} already runs {replicas} instance(s)")
+        db = next((s for s in self.specs.values() if s.max_connections), None)
+        if db and db.max_connections and spec.uses_db_pool:
+            needed = db_connection_capacity(
+                self.specs, {**self.desired_instances(), service: replicas}
+            )
+            if needed > db.max_connections:
+                raise OperationError(
+                    f"scaling {service} to {replicas} would let pools open {needed} connections; "
+                    f"{db.name} allows {db.max_connections}"
+                )
+        old = st.desired
+        if replicas > old:
+            for idx in range(old + 1, replicas + 1):
+                st.restarting[idx] = self._restart_ticks  # new instances must start first
+        else:
+            for idx in range(replicas + 1, old + 1):
+                st.restarting.pop(idx, None)
+            st.rollout = [i for i in st.rollout if i <= replicas]
+            if st.rollout_active is not None and st.rollout_active > replicas:
+                st.rollout_active = None
+            st.leaked_conns *= replicas / old  # removed instances close their pools
+        st.desired = replicas
+        self._pending_logs.append(
+            (service, "INFO", f"Scaled from {old} to {replicas} instances (by {actor})")
+        )
+        verb = "adding" if replicas > old else "removing"
+        return OperationResult(
+            "scale_service",
+            service,
+            [f"{old} -> {replicas} instances ({verb} {abs(replicas - old)})"],
+        )
+
+    def flush_cache(self, service: str, actor: str) -> OperationResult:
+        self._spec_or_raise(service, ServiceKind.CACHE)
+        st = self._state[service]
+        if self._healthy(service, self._faults_by_service()) == 0:
+            raise OperationError(f"{service} has no healthy instances to flush")
+        effects = []
+        for fault in [f for f in self._faults.values() if f.service == service]:
+            if fault.type is FaultType.CACHE_DEGRADATION:
+                del self._faults[fault.id]
+                effects.append("cache_degradation cleared")
+        st.cold_ticks = self._warmup_ticks
+        self._pending_logs.append(
+            (service, "WARNING", f"FLUSHALL executed by {actor}; cache is warming up")
+        )
+        effects.append(
+            f"cache emptied: hit rate starts at {1 - CACHE_COLD_PENALTY:.0%} of normal "
+            f"and recovers over ~{CACHE_WARMUP_SECONDS}s (extra database reads meanwhile)"
+        )
+        return OperationResult("clear_cache", service, effects)
+
+    def adjust_resources(self, service: str, actor: str) -> OperationResult:
+        """Raise CPU and memory limits one step. Pods pick up new limits only when
+        they restart, so this starts a rolling restart and the new limits apply
+        when it completes."""
+        self._spec_or_raise(service, ServiceKind.API, ServiceKind.DATABASE)
+        st = self._state[service]
+        target = st.resource_factor * RESOURCE_STEP
+        if target > MAX_RESOURCE_FACTOR + 1e-9:
+            raise OperationError(
+                f"{service} is already at the maximum resource allocation "
+                f"({st.resource_factor:.2f}x the default)"
+            )
+        result = self.restart_service(service, actor)  # raises if a rollout is running
+        st.pending_resource_factor = target
+        return OperationResult(
+            "adjust_resources",
+            service,
+            [f"CPU/memory limits {st.resource_factor:.2f}x -> {target:.2f}x", *result.effects],
+        )
+
+    def rollback_deployment(self, service: str, actor: str) -> OperationResult:
+        self._spec_or_raise(service, ServiceKind.API)
+        st = self._state[service]
+        if st.previous_version is None:
+            raise OperationError(
+                f"{service} has no earlier version to roll back to (current "
+                f"{_fmt_version(st.version)})"
+            )
+        bad, target = st.version, st.previous_version
+        regression = next(
+            (
+                f
+                for f in self._faults.values()
+                if f.service == service and f.type is FaultType.LATENCY_REGRESSION
+            ),
+            None,
+        )
+        effects = [f"{_fmt_version(bad)} -> {_fmt_version(target)}"]
+        if regression is not None:
+            del self._faults[regression.id]
+            self._on_fault_ended(regression, actor)  # records the rollback deployment
+            effects.append("latency_regression cleared")
+        else:
+            st.version, st.previous_version = target, None
+            self._pending_deploys.append(
+                (service, _fmt_version(target), _fmt_version(bad), "rollback", actor)
+            )
+        return OperationResult("rollback_deployment", service, effects)
 
     def tick(self, now: datetime) -> TickResult:
         logs: list[LogRecord] = []
@@ -300,7 +523,7 @@ class SimulationEngine:
         # Postgres connection count is the sum of its callers' pools. It's known only
         # after callers are computed, so the "too many connections" effect uses the
         # previous tick's total — a one-tick lag, like a real exporter scrape.
-        db_total = sum(c.pool_active or 0 for c in computed.values()) + 5
+        db_total = sum(c.pool_active or 0 for c in computed.values()) + RESERVED_DB_CONNECTIONS
         computed[DB_SERVICE].db_conn_total = db_total
         self._db_conn_prev = db_total
 
@@ -323,6 +546,7 @@ class SimulationEngine:
             bad = st.version
             st.version = st.bad_deploy_previous
             st.bad_deploy_previous = None
+            st.previous_version = None
             self._pending_deploys.append(
                 (fault.service, _fmt_version(st.version), _fmt_version(bad), "rollback", actor)
             )
@@ -341,6 +565,8 @@ class SimulationEngine:
 
     def _advance_restarts(self, now: datetime, logs: list[LogRecord]) -> None:
         for name, st in self._state.items():
+            if st.cold_ticks:
+                st.cold_ticks -= 1
             for idx in list(st.restarting):
                 st.restarting[idx] -= 1
                 if st.restarting[idx] <= 0:
@@ -354,6 +580,64 @@ class SimulationEngine:
                             instance=f"{name}-{idx}",
                         )
                     )
+                    if idx == st.rollout_active:
+                        self._rollout_step_done(name, st, now, logs)
+            # maxUnavailable = 1: the next instance goes only when none is restarting,
+            # including instances that were OOM-killed meanwhile.
+            if st.rollout and st.rollout_active is None and not st.restarting:
+                idx = st.rollout.pop(0)
+                st.rollout_active = idx
+                st.restarting[idx] = self._restart_ticks
+                logs.append(
+                    LogRecord(
+                        name,
+                        now,
+                        "INFO",
+                        f"Rolling restart: stopping {name}-{idx} "
+                        f"({len(st.rollout)} more to go, by {st.rollout_actor})",
+                        instance=f"{name}-{idx}",
+                    )
+                )
+
+    @property
+    def _restart_ticks(self) -> int:
+        return max(1, RESTART_SECONDS // self.tick_seconds)
+
+    def _rollout_step_done(
+        self, name: str, st: _ServiceState, now: datetime, logs: list[LogRecord]
+    ) -> None:
+        # A restarted instance starts with a fresh heap and gives its leaked
+        # connections back. Leak state is service-wide, so each instance takes its
+        # share; after the last one it is zero. If the leak's cause (the fault) is
+        # still present, it starts accumulating again — as it would in reality.
+        share = len(st.rollout) + 1
+        st.leak_pct -= st.leak_pct / share
+        st.leaked_conns -= st.leaked_conns / share
+        st.rollout_active = None
+        if self.specs[name].kind is ServiceKind.CACHE:
+            st.cold_ticks = self._warmup_ticks
+        if st.rollout:
+            return
+        effects = []
+        if st.pending_resource_factor is not None:
+            st.resource_factor = st.pending_resource_factor
+            st.pending_resource_factor = None
+            effects.append(f"resource limits now {st.resource_factor:.2f}x")
+        for fault in [f for f in self._faults.values() if f.service == name]:
+            if fault.type in RESTART_CLEARS:
+                del self._faults[fault.id]
+                self._on_fault_ended(fault, st.rollout_actor)
+                effects.append(f"{fault.type.value} cleared")
+        logs.append(
+            LogRecord(
+                name,
+                now,
+                "INFO",
+                f"Rolling restart complete: {st.desired}/{st.desired} instances replaced"
+                + (f" ({'; '.join(effects)})" if effects else ""),
+                attributes={"actor": st.rollout_actor},
+            )
+        )
 
     def _routine_deploys(self) -> None:
         p = self.tick_seconds * ROUTINE_DEPLOYS_PER_SERVICE_PER_DAY / 86_400
@@ -364,6 +648,7 @@ class SimulationEngine:
                 continue
             previous = st.version
             st.version = (previous[0], previous[1], previous[2] + 1)
+            st.previous_version = previous
             self._pending_deploys.append(
                 (
                     spec.name,
@@ -387,7 +672,8 @@ class SimulationEngine:
     def _capacity(self, name: str, faults: dict[str, dict[FaultType, float]]) -> float:
         spec = self.specs[name]
         cpu = faults.get(name, {}).get(FaultType.CPU_SPIKE, 0.0)
-        return self._healthy(name, faults) * spec.capacity_rps_per_instance / (1 + 1.5 * cpu)
+        per_instance = spec.capacity_rps_per_instance * self._state[name].resource_factor
+        return self._healthy(name, faults) * per_instance / (1 + 1.5 * cpu)
 
     def _healthy(self, name: str, faults: dict[str, dict[FaultType, float]]) -> int:
         if FaultType.SERVICE_OUTAGE in faults.get(name, {}):
@@ -398,7 +684,8 @@ class SimulationEngine:
         degraded = faults.get(CACHE_SERVICE, {}).get(FaultType.CACHE_DEGRADATION, 0.0)
         if self._healthy(CACHE_SERVICE, faults) == 0:
             return 0.0
-        return _clamp(BASE_CACHE_HIT_RATE - 0.7 * degraded, 0.0, 1.0)
+        warmth = 1 - CACHE_COLD_PENALTY * self._state[CACHE_SERVICE].cold_ticks / self._warmup_ticks
+        return _clamp((BASE_CACHE_HIT_RATE - 0.7 * degraded) * warmth, 0.0, 1.0)
 
     def _extra_db_calls(self, spec: ServiceSpec, hit_rate: float) -> float:
         """Cache misses beyond baseline become database reads."""
@@ -544,11 +831,17 @@ class SimulationEngine:
         if pool_waiting:
             p99 = max(p99, POOL_ACQUIRE_TIMEOUT_MS)
 
+        # CPU and memory are percentages *of the limit*, so a larger limit (after
+        # adjust_resources) lowers them. Utilisation is already relative to capacity.
+        factor = st.resource_factor
         cpu = (
-            spec.base_cpu_pct
+            (
+                spec.base_cpu_pct
+                + 45 * f.get(FaultType.CPU_SPIKE, 0.0)
+                + 35 * f.get(FaultType.SLOW_QUERIES, 0.0)
+            )
+            / factor
             + 65 * util
-            + 45 * f.get(FaultType.CPU_SPIKE, 0.0)
-            + 35 * f.get(FaultType.SLOW_QUERIES, 0.0)
             + self._noise(name, "cpu", 2.5)
         )
 
@@ -556,11 +849,8 @@ class SimulationEngine:
         st.gc_phase = (st.gc_phase + 2 * math.pi * self.tick_seconds / 600) % (2 * math.pi)
         st.leak_pct += f.get(FaultType.MEMORY_LEAK, 0.0) * 0.6 * self.tick_seconds / 5
         memory = (
-            spec.base_memory_pct
-            + 3 * (st.gc_phase / math.pi - 1)
-            + st.leak_pct
-            + self._noise(name, "mem", 1.0)
-        )
+            spec.base_memory_pct + 3 * (st.gc_phase / math.pi - 1) + st.leak_pct
+        ) / factor + self._noise(name, "mem", 1.0)
         oom_killed = None
         if memory >= OOM_THRESHOLD_PCT and healthy > 0:
             idx = st.healthy_indices()[-1]

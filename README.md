@@ -5,7 +5,7 @@ fleet, detects anomalies, has a Claude tool-using agent investigate incidents
 against real (simulated) evidence, and proposes remediations that only run
 after a human approves them.
 
-> **Status:** Milestone 4 of 7 — AI incident investigation. See [Roadmap](#roadmap).
+> **Status:** Milestone 5 of 7 — human-approved remediation. See [Roadmap](#roadmap).
 
 Design rationale, data model and the agent safety boundary are in
 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
@@ -99,8 +99,16 @@ make fe-check      # frontend type-check + production build
 | `POST /api/v1/incidents/{ref}/investigations` | Queue an AI investigation (409 if one is running, 503 without an API key) |
 | `GET /api/v1/investigations/{id}` | Investigation with every model and tool step |
 | `GET /api/v1/incidents/{ref}/report` | Latest report (complete or partial) |
+| `GET /api/v1/remediations?status=proposed` | The approval queue (any status filter) |
+| `GET /api/v1/incidents/{ref}/remediations` | An incident's remediations, with live impact preview |
+| `POST /api/v1/incidents/{ref}/remediations` | Propose an action by hand 🔒 |
+| `POST /api/v1/remediations/{id}/approve` | Approve and queue for execution 🔒 (409 if decided, expired or the service is busy) |
+| `POST /api/v1/remediations/{id}/reject` | Reject with a reason 🔒 |
+| `GET /api/v1/remediations/actions` | The action catalogue and where each action applies |
+| `GET /api/v1/audit?incident=&entity_id=&actor=` | Append-only audit log |
 | `/api/v1/simulation/*` | Fault injection and simulator status (not mounted in production) |
 
+🔒 = needs `Authorization: Bearer <operator token>` (see `OPERATOR_TOKENS`).
 Full schema at `/docs`.
 
 ---
@@ -122,9 +130,49 @@ recommended remediations. The same investigation is available through the API
 `GET /api/v1/incidents/INC-1/report`) and on the incident timeline.
 
 The agent can only read. It has seven read-only tools; remediations it
-recommends are data in the report and are executed only after human approval
-(Milestone 5). The CLI prints the number of model and tool calls, tokens used
+recommends are data in the report. The worker turns them into proposals, and
+nothing runs until an operator approves one (next section). The CLI prints the number of model and tool calls, tokens used
 and an estimated cost for each run.
+
+---
+
+## Remediation (human-approved)
+
+The agent proposes; a human decides; only the worker's executor acts.
+
+```bash
+make fault svc=orders-service type=latency_regression   # a deploy that isn't routine
+make investigate inc=INC-1                              # report recommends a rollback
+make remediations inc=INC-1                             # proposal + impact preview
+make approve rem=<id> token=<operator token>            # executes within seconds
+make audit inc=INC-1                                    # who proposed, approved, ran it
+```
+
+Five actions, each modelled in the simulator with realistic side effects:
+
+| Action | Applies to | What happens in the fleet |
+|---|---|---|
+| `rollback_deployment` | API services | Returns to the previous version; refused if the service was deployed again since the proposal |
+| `restart_service` | any | Rolling restart, one instance at a time; frees leaked memory/connections (a leak *recurs* if its cause remains) |
+| `scale_service` | API services | New instances ready after ~30 s; refused if pools could exceed Postgres `max_connections` |
+| `clear_cache` | cache | Ends an eviction storm; hit rate halves and re-warms over ~60 s, loading the DB |
+| `adjust_resources` | API, database | CPU/memory limits ×1.5 (max twice) via a rolling restart |
+
+Safety properties, each covered by a test:
+
+- **Authenticated approval.** Approve/reject need an operator token; the
+  token's name — not a request field — is recorded as the approver.
+- **Exactly one approval, at most one execution.** Status changes are
+  compare-and-set; a partial unique index allows one approved/executing action
+  per service; the job id is derived from the remediation and never retried.
+- **Re-validated at execution.** Stale approvals (5 min), stale proposals
+  (30 min), resolved incidents and a fleet that has moved on are refused.
+- **The executor is the only path.** A test checks that nothing else calls
+  the engine's operations, and the agent package can't import remediation code.
+- **Append-only audit.** A database trigger rejects `UPDATE`/`DELETE` on
+  `audit_log`.
+
+Details: ARCHITECTURE.md §9.
 
 ---
 
@@ -196,6 +244,10 @@ All configuration is via environment variables, validated at startup by
 | `AGENT_EFFORT` | no | `medium` | `low` / `medium` / `high` |
 | `AGENT_MAX_TOOL_CALLS` | no | `20` | Hard budget per investigation |
 | `AGENT_AUTO_INVESTIGATE` | no | `false` | Investigate new SEV1/SEV2 incidents automatically |
+| `OPERATOR_TOKENS` | for approvals | `{}` | JSON `{"name": "token"}`; tokens ≥16 chars, unique. Empty = approvals return 503 |
+| `REMEDIATION_PROPOSAL_TTL_MINUTES` | no | `30` | Undecided proposals expire (stale evidence) |
+| `REMEDIATION_APPROVAL_TTL_S` | no | `300` | Approvals not executed in time are void |
+| `REMEDIATION_FOUR_EYES` | no | `false` | A manual proposer can't approve their own proposal |
 | `SIM_SEED` | no | `42` | Same seed → same simulated world |
 | `SIM_TICK_SECONDS` | no | `5` | Must divide 60 |
 | `SIM_BACKFILL_MINUTES` | no | `60` | History generated on worker start (gap only) |
@@ -223,6 +275,7 @@ sentinelai/
 │   │   ├── logs/              # log ingestion
 │   │   ├── detection/         # detectors, correlation planner, evaluation harness
 │   │   ├── agent/             # tools, report schema, orchestrator loop, CLI
+│   │   ├── remediation/       # action catalogue, approval workflow, executor
 │   │   ├── worker/            # arq jobs: tick, detect, backfill, faults, retention
 │   │   └── observability/     # Prometheus metrics, request-context middleware
 │   ├── alembic/               # migrations
@@ -236,9 +289,8 @@ sentinelai/
 └── docker-compose.yml
 ```
 
-The remediation package is added in their
-milestones (see ARCHITECTURE.md §4). How the simulator models traffic,
-queueing, connection pools and failure propagation is in ARCHITECTURE.md §6.
+How the simulator models traffic, queueing, connection pools and failure
+propagation is in ARCHITECTURE.md §6.
 
 ---
 
@@ -252,6 +304,7 @@ queueing, connection pools and failure propagation is in ARCHITECTURE.md §6.
       correlation, incident lifecycle and timeline, evidence linking, evaluation harness
 - [x] **M4 — AI investigation agent:** 7 read-only tools, bounded loop, evidence-grounded reports,
       full audit trail, CLI + API
-- [ ] **M5 — Remediation:** approval state machine, simulated execution, audit log
+- [x] **M5 — Remediation:** approval state machine, authenticated approvals, simulated
+      execution with live re-validation, append-only audit log
 - [ ] **M6 — Dashboard:** metrics charts, incidents, investigations, approvals
 - [ ] **M7 — Hardening:** failure-mode tests, performance, production images, deployment

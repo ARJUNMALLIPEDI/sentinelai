@@ -73,6 +73,10 @@ def print_report(report: dict[str, Any]) -> None:
                 f" • {r['action']} {r['target_service']}{reps} [risk {r['risk']}]"
                 f" — {r['rationale']}"
             )
+        print(
+            f"{DIM}   The worker turns these into proposals within ~15s. Review and approve: "
+            f"make remediations / make approve rem=<id> token=<operator token>{RESET}"
+        )
     for issue in report.get("separate_issues", []):
         print(
             f"\n{BOLD}Separate issue{RESET}: {issue['statement']} ({', '.join(issue['services'])})"

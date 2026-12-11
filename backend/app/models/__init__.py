@@ -9,16 +9,25 @@ from app.domain.enums import (
     IncidentStatus,
     InvestigationStatus,
     LogLevel,
+    RemediationAction,
+    RemediationStatus,
+    RiskLevel,
     ServiceKind,
     ServiceTier,
 )
 from app.models.incident import Anomaly, Incident, IncidentEvent, IncidentService
 from app.models.investigation import AgentStep, IncidentReportRecord, Investigation
+from app.models.remediation import AuditLogEntry, Remediation
 from app.models.service import Service, ServiceDependency
 from app.models.telemetry import Deployment, LogEntry, MetricSample
 
 __all__ = [
     "AgentStep",
+    "AuditLogEntry",
+    "Remediation",
+    "RemediationAction",
+    "RemediationStatus",
+    "RiskLevel",
     "IncidentReportRecord",
     "Investigation",
     "InvestigationStatus",

@@ -280,3 +280,21 @@ def dependencies_first(specs: Mapping[str, ServiceSpec]) -> list[str]:
 
 def dependents_of(specs: Mapping[str, ServiceSpec], target: str) -> list[str]:
     return [s.name for s in specs.values() if any(d.target == target for d in s.dependencies)]
+
+
+# Connections Postgres keeps for itself (superuser, replication, monitoring).
+RESERVED_DB_CONNECTIONS = 5
+
+
+def db_connection_capacity(specs: Mapping[str, ServiceSpec], desired: Mapping[str, int]) -> int:
+    """Connections the fleet could open if every pool filled: Σ pool × instances + reserve.
+
+    Scaling an API service multiplies its pool. If this exceeds the database's
+    ``max_connections``, a busy fleet gets "too many clients" errors — so a
+    scale-up that crosses it is refused rather than approved into an outage.
+    """
+    pools = sum(
+        (spec.db_pool_per_instance or 0) * desired.get(name, spec.instances)
+        for name, spec in specs.items()
+    )
+    return pools + RESERVED_DB_CONNECTIONS

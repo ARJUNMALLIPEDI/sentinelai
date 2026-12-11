@@ -42,3 +42,41 @@ def test_cors_origins_parse_from_json_env(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("CORS_ORIGINS", '["http://a.test", "http://b.test"]')
     s = Settings(_env_file=None)  # type: ignore[call-arg]
     assert s.cors_origins == ["http://a.test", "http://b.test"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("", set()), ("{}", set()), ('{"oncall": "a-long-enough-token-1"}', {"oncall"})],
+)
+def test_operator_tokens_parse_from_env(
+    monkeypatch: pytest.MonkeyPatch, raw: str, expected: set[str]
+) -> None:
+    from app.core.config import Settings
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db/x")
+    monkeypatch.setenv("REDIS_URL", "redis://r:6379/0")
+    monkeypatch.setenv("OPERATOR_TOKENS", raw)
+    s = Settings(_env_file=None)
+    assert set(s.operator_tokens) == expected
+    assert "a-long-enough-token-1" not in repr(s)
+    assert s.approvals_configured is bool(expected)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "error"),
+    [
+        ({"oncall": "short"}, "at least 16"),
+        ({"bad name!": "a-long-enough-token-1"}, "operator name"),
+        ({"a": "a-long-enough-token-1", "b": "a-long-enough-token-1"}, "unique"),
+    ],
+)
+def test_weak_or_ambiguous_operator_tokens_are_rejected(tokens: dict[str, str], error: str) -> None:
+    with pytest.raises(ValidationError, match=error):
+        make_settings(operator_tokens=tokens)
+
+
+def test_placeholder_operator_token_is_refused_in_production() -> None:
+    placeholder = {"oncall": "change-me-to-a-long-random-token"}
+    assert make_settings(operator_tokens=placeholder).approvals_configured
+    with pytest.raises(ValidationError, match="placeholder"):
+        make_settings(environment="production", operator_tokens=placeholder)

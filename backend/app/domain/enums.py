@@ -73,6 +73,11 @@ class IncidentEventKind(StrEnum):
     INVESTIGATION_STARTED = "investigation_started"
     INVESTIGATION_COMPLETED = "investigation_completed"
     INVESTIGATION_FAILED = "investigation_failed"
+    REMEDIATION_PROPOSED = "remediation_proposed"
+    REMEDIATION_APPROVED = "remediation_approved"
+    REMEDIATION_REJECTED = "remediation_rejected"
+    REMEDIATION_SUCCEEDED = "remediation_succeeded"
+    REMEDIATION_FAILED = "remediation_failed"
 
 
 class Signal(StrEnum):
@@ -94,3 +99,29 @@ class InvestigationStatus(StrEnum):
     COMPLETED = "completed"  # a validated report was produced
     INCOMPLETE = "incomplete"  # a budget ran out; a partial report was stored
     FAILED = "failed"  # the model or the platform errored
+
+
+class RemediationAction(StrEnum):
+    """The fixed catalogue of actions the remediation executor can perform."""
+
+    RESTART_SERVICE = "restart_service"
+    SCALE_SERVICE = "scale_service"
+    CLEAR_CACHE = "clear_cache"
+    ADJUST_RESOURCES = "adjust_resources"
+    ROLLBACK_DEPLOYMENT = "rollback_deployment"
+
+
+class RemediationStatus(StrEnum):
+    PROPOSED = "proposed"  # waiting for a human decision
+    APPROVED = "approved"  # approved, queued for the executor
+    REJECTED = "rejected"  # declined by a human or by policy
+    EXPIRED = "expired"  # evidence went stale, or a newer report superseded it
+    EXECUTING = "executing"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"  # a precondition failed at execution time, or the action errored
+
+
+class RiskLevel(StrEnum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"

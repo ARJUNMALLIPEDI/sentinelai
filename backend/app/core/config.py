@@ -4,11 +4,13 @@ Every tunable lives here so nothing is read from ``os.environ`` ad hoc elsewhere
 Secrets are typed as ``SecretStr`` so they never appear in logs or reprs.
 """
 
+import json
+import re
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, SecretStr, ValidationInfo, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -68,6 +70,49 @@ class Settings(BaseSettings):
     # Off by default: every investigation costs API tokens. When on, new SEV1/SEV2
     # incidents are investigated automatically.
     agent_auto_investigate: bool = False
+
+    # --- remediation ---
+    # Operators who may propose, approve and reject remediations, as {"name": "token"}.
+    # Requests authenticate with "Authorization: Bearer <token>"; the name is recorded
+    # as the actor. Empty = approvals are disabled (the endpoints return 503).
+    operator_tokens: Annotated[dict[str, SecretStr], NoDecode] = Field(default_factory=dict)
+    # Proposals older than this expire: the evidence they were based on is stale.
+    remediation_proposal_ttl_minutes: int = Field(default=30, ge=1, le=24 * 60)
+    # An approval not executed within this many seconds is void (the situation moved on).
+    remediation_approval_ttl_s: int = Field(default=300, ge=10, le=3600)
+    # Four-eyes: whoever proposed a remediation by hand may not approve it.
+    remediation_four_eyes: bool = False
+
+    @property
+    def approvals_configured(self) -> bool:
+        return bool(self.operator_tokens)
+
+    @field_validator("operator_tokens", mode="before")
+    @classmethod
+    def _parse_operator_tokens(cls, v: Any) -> Any:
+        # An empty OPERATOR_TOKENS= (as in a fresh .env) means "no operators", not an error.
+        if isinstance(v, str):
+            return json.loads(v) if v.strip() else {}
+        return v
+
+    @field_validator("operator_tokens")
+    @classmethod
+    def _sane_operator_tokens(
+        cls, v: dict[str, SecretStr], info: ValidationInfo
+    ) -> dict[str, SecretStr]:
+        for name, token in v.items():
+            if info.data.get("environment") == "production" and token.get_secret_value().startswith(
+                "change-me"
+            ):
+                raise ValueError(f"operator token for {name!r} is the .env.example placeholder")
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name):
+                raise ValueError(f"operator name {name!r} must be 1-64 of [A-Za-z0-9._-]")
+            if len(token.get_secret_value()) < 16:
+                raise ValueError(f"operator token for {name!r} must be at least 16 characters")
+        secrets = [t.get_secret_value() for t in v.values()]
+        if len(set(secrets)) != len(secrets):
+            raise ValueError("operator tokens must be unique")
+        return v
 
     @property
     def agent_configured(self) -> bool:

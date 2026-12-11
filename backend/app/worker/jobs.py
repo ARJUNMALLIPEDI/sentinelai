@@ -38,6 +38,8 @@ from app.detection.correlation import CorrelationConfig
 from app.domain.enums import DeploymentKind, IncidentSeverity, LogLevel
 from app.logs.ingest import ingest_logs
 from app.monitoring.snapshots import FAULTS_KEY, HEARTBEAT_KEY, write_snapshots
+from app.remediation import service as remediation
+from app.remediation.executor import execute_remediation as run_remediation
 from app.repositories import catalog
 from app.repositories import incidents as incident_repo
 from app.repositories import telemetry as repo
@@ -132,6 +134,11 @@ async def startup(ctx: dict[str, Any]) -> None:
     abandoned = await fail_stale(ctx["state"].sessionmaker, settings.agent_timeout_s)
     if abandoned:
         logger.warning("investigations_abandoned", extra={"ctx": {"count": abandoned}})
+    async with ctx["state"].sessionmaker() as s:
+        interrupted = await remediation.fail_interrupted(s, utcnow())
+        await s.commit()
+    if interrupted:
+        logger.warning("remediations_interrupted", extra={"ctx": {"count": interrupted}})
     logger.info(
         "worker_started",
         extra={"ctx": {"tick_seconds": settings.sim_tick_seconds, "seed": settings.sim_seed}},
@@ -349,6 +356,8 @@ async def investigate(ctx: dict[str, Any], investigation_id: str) -> dict[str, A
         await llm.close()
     if outcome is None:
         return {"ok": False, "error": "investigation was not queued"}
+    if outcome.report is not None:
+        await remediation_housekeeping(ctx)  # surface its proposals now, not on the next cron
     return {
         "ok": outcome.status == "completed",
         "status": outcome.status,
@@ -365,3 +374,41 @@ async def prune(ctx: dict[str, Any]) -> dict[str, int]:
         await session.commit()
     logger.info("telemetry_pruned", extra={"ctx": counts})
     return counts
+
+
+# ---- remediation -----------------------------------------------------------------------
+
+
+async def execute_remediation(ctx: dict[str, Any], remediation_id: str) -> dict[str, Any]:
+    """Run an approved remediation. Registered with max_tries=1: never retried."""
+    state: WorkerState = ctx["state"]
+    outcome = await run_remediation(
+        state.sessionmaker,
+        state.engine,
+        uuid.UUID(remediation_id),
+        approval_ttl_s=state.settings.remediation_approval_ttl_s,
+    )
+    if outcome is None:
+        return {"ok": False, "error": "remediation was not approved (or already claimed)"}
+    await publish_faults(state)  # an action may have ended a fault
+    return {"ok": outcome.error is None, "status": outcome.status.value, "error": outcome.error}
+
+
+async def remediation_housekeeping(ctx: dict[str, Any]) -> dict[str, int]:
+    """Proposals from new reports (including CLI investigations); expiry of stale ones."""
+    state: WorkerState = ctx["state"]
+    now = utcnow()
+    ttl = timedelta(minutes=state.settings.remediation_proposal_ttl_minutes)
+    async with state.sessionmaker() as s:
+        proposed = await remediation.sync_from_reports(s, now, ttl)
+        expired = await remediation.expire_stale(s, now, ttl)
+        voided = await remediation.fail_unexecuted(
+            s, now, state.settings.remediation_approval_ttl_s
+        )
+        await s.commit()
+    if proposed or expired or voided:
+        logger.info(
+            "remediation_housekeeping",
+            extra={"ctx": {"proposed": proposed, "expired": expired, "voided": voided}},
+        )
+    return {"proposed": proposed, "expired": expired, "voided": voided}

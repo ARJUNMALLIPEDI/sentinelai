@@ -40,7 +40,7 @@ Two non-functional requirements shape almost every decision:
 │                               FastAPI  "api" process                          │
 │  routes ─► services (business logic) ─► repositories (SQLAlchemy)             │
 │  /metrics (Prometheus)   /health/live   /health/ready                         │
-│  Approval endpoints ──► remediation.executor (only path that mutates infra)   │
+│  Approval endpoints (operator token) ──► enqueue "execute_remediation"        │
 └───────┬──────────────────────────────┬──────────────────────────────┬────────┘
         │ SQL                          │ enqueue jobs / cache          │ scrape
 ┌───────▼────────┐            ┌────────▼────────┐             ┌────────▼───────┐
@@ -56,6 +56,8 @@ Two non-functional requirements shape almost every decision:
 │  monitoring.collector ─► detection.detectors ─► incidents.service           │
 │  agent.orchestrator  ◄─ "investigate incident" job                          │
 │      └─ Claude API (tool use) ⇄ agent.tools (read-only, typed, validated)   │
+│  remediation.executor ◄─ approved job (the ONLY path that mutates           │
+│       the fleet on purpose) ─► simulation.engine operations                 │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -144,7 +146,8 @@ because "service" already means a microservice in the fleet, and
 api ─► repositories ─► models/db
 api ─► monitoring (pure)        worker ─► simulation + detection + repositories + logs
 agent ─► agent.tools ─► repositories (read-only functions)
-remediation.executor ─► worker jobs ─► simulation (the ONLY path that mutates the fleet)
+worker job ─► remediation.executor ─► engine operations (the ONLY path that mutates the fleet)
+api ─► remediation.service (propose/decide) ─► enqueue; never the engine
 core, domain ◄─ everything
 ```
 
@@ -173,14 +176,16 @@ incidents (number → INC-n, status, severity, signals_cleared_at, last_activity
    │       ONE active per incident (partial unique index)  ──< agent_steps (audit trail)
    └──< incident_reports (report JSONB, partial, root-cause status)
 
---- planned ---
-incidents ──< remediations (action, params, status: proposed→approved|rejected→executing→succeeded|failed)
+   └──< remediations (action, target service, params, status, risk, evidence,
+           report_id + report_index UNIQUE, preconditions JSONB, decision, result)
+           ONE approved-or-executing per service (partial unique index)
 
-audit_log (actor, action, entity, entity_id, payload JSONB, ts) — append-only
+audit_log (ts, actor, action, entity, entity_id, incident_id, payload JSONB)
+   append-only, enforced by a trigger; no foreign keys (outlives what it records)
 ```
 
-Shipped so far: everything above the last `planned` line (M1: `services`;
-M2: telemetry; M3: incidents; M4: investigations). Instance-level rows are deliberately absent — instance counts live on
+Shipped: M1 `services`; M2 telemetry; M3 incidents; M4 investigations;
+M5 remediations and the audit log. Instance-level rows are deliberately absent — instance counts live on
 each metric sample, which is all health and investigation need.
 
 **Wide vs narrow metrics.** `metric_samples` has a typed column per signal
@@ -411,7 +416,81 @@ Live runs use `make investigate inc=INC-n`.
 
 ---
 
-## 9. Engineering challenges
+## 9. Remediation (M5)
+
+```
+report.recommended_remediations ─► housekeeping (worker, every 15 s and after each
+   investigation) ─► catalogue checks ─► remediations: proposed | rejected by policy
+POST /incidents/INC-1/remediations (operator) ─► proposed
+POST /remediations/{id}/approve (operator token)
+   ─► CAS proposed→approved (+ timeline, audit) ─► enqueue "rem-{id}" (max_tries=1)
+worker: execute_remediation
+   ─► CAS approved→executing ─► re-validate vs live engine ─► engine operation
+   ─► succeeded | failed (+ before/after state, timeline, audit)
+```
+
+**Status machine** (`domain/remediations.py`): `proposed → approved |
+rejected | expired`, `approved → executing | failed`, `executing → succeeded |
+failed`. Everything else is terminal. A failed action is re-proposed, never
+retried.
+
+**Who may decide.** Approve and reject require an operator bearer token
+(`OPERATOR_TOKENS`, compared in constant time). The token's *name* is the
+actor everywhere downstream — timeline, audit log, and the simulator's own
+deployment record (`initiated_by`). There is no free-text actor field on these
+endpoints, so a request can't claim to be someone else. An optional four-eyes
+rule stops a person approving their own manual proposal. *Tradeoff:* static
+tokens are not SSO; they make approval an authenticated, attributable act with
+one dependency that an OIDC integration would replace.
+
+**Concurrency, defended in layers.**
+
+| Risk | Defence |
+|---|---|
+| Double click / two approvers | `UPDATE … WHERE status = 'proposed'`; the loser gets 409. Proposal content is immutable, so status is the whole version |
+| Restart + rollback racing on one service | partial unique index: one `approved`/`executing` row per service |
+| Job enqueued twice | job id `rem-{id}` |
+| Job retried after a timeout | `max_tries=1`; claim is CAS `approved → executing` |
+| Worker dies mid-action | `executing` rows are failed on the next start (the fleet was reset anyway) |
+| Approval job lost (Redis flush) | housekeeping fails approvals older than `REMEDIATION_APPROVAL_TTL_S` |
+
+**Re-validation at execution.** An approval is for a situation. The executor
+refuses an approval older than 5 minutes, a rollback whose service was deployed
+again since the proposal (the proposal stores the version it targets), and
+anything the engine's own checks reject at that moment: a rollout already in
+progress, a cache with no healthy instance, a scale-up that would let
+connection pools exceed Postgres `max_connections`. Proposals expire after 30
+minutes or when their incident resolves, and a newer report supersedes the
+agent's still-pending ones.
+
+**Actions are simulated, not scripted.** Each one changes engine state and the
+consequences emerge from the same model as faults (§6): a rolling restart
+removes one instance at a time, so a busy service sheds load while it runs; a
+restart frees leaked connections, but a leak whose cause remains comes back
+(detection records the regression); a cache flush ends an eviction storm and
+then re-warms, pushing extra reads to the database; new instances need ~30 s
+before they take traffic. So "succeeded" means the action was applied — whether
+it *fixed* the incident is for detection and the responders to judge, exactly
+as in production.
+
+**Risk is never understated.** The effective risk is the highest of what the
+proposer said, the action's floor in the catalogue, and the situation (taking
+down a single-instance service is high risk). The API returns an impact preview
+computed against the current catalog.
+
+**Audit log.** Every proposal, decision, expiry, execution start and outcome
+writes one row in the same transaction as the change. A trigger rejects
+`UPDATE` and `DELETE`, so the record holds even against a bug or a manual SQL
+session. Timeline events are the responder-facing view of the same facts.
+
+**Boundaries.** The agent package cannot import `app.remediation` (existing
+contract test). A new test parses the code base and requires that only
+`remediation/executor.py` calls the engine's operation methods. The API never
+touches the engine; it decides and enqueues.
+
+---
+
+## 10. Engineering challenges
 
 1. **Realistic, correlated failures.** *(Addressed in M2, §6.)* Faults are
    local; propagation comes from the dependency graph, queueing and pool
@@ -424,9 +503,9 @@ Live runs use `make investigate inc=INC-n`.
 4. **LLM grounding and cost.** *(Addressed in M4, §8.)* Bounded loop,
    enforced evidence citations with self-correction, prompt caching, token
    and cost accounting per investigation.
-5. **Approval safety.** Remediation transitions are a strict state machine
-   with optimistic locking so a double-click can't execute twice; the executor
-   re-validates the action against current state at execution time.
+5. **Approval safety.** *(Addressed in M5, §9.)* Compare-and-set status
+   transitions, a partial unique index per service, at-most-once jobs, and
+   re-validation against the live fleet at execution time.
 6. **Time-series growth.** ~140k metric rows/day at 5 s ticks. M2 has the
    `(service_id, ts)` index and a 15-minute retention job (24 h default);
    daily partitions (drop a partition instead of `DELETE`) come when needed.

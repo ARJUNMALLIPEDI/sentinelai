@@ -2,7 +2,7 @@
 -include .env
 API_PORT ?= 8000
 
-.PHONY: up down logs logs-worker test test-unit lint migrate migration fe-check fault evaluate investigate
+.PHONY: up down logs logs-worker test test-unit lint migrate migration fe-check fault evaluate investigate remediations approve reject audit
 
 up:            ## Build and start the full stack
 	docker compose up --build -d
@@ -44,3 +44,18 @@ evaluate:      ## Detection quality report (false positives, time-to-detect) ove
 
 investigate:   ## Run an AI investigation and watch it: make investigate inc=INC-1
 	docker compose exec api python -m app.agent.cli $(inc)
+
+remediations:  ## Approval queue (proposed remediations), or one incident's: make remediations inc=INC-1
+	@curl -s "http://localhost:$(API_PORT)/api/v1/$(if $(inc),incidents/$(inc)/remediations,remediations?status=proposed)" | python3 -m json.tool
+
+approve:       ## Approve and execute: make approve rem=<id> token=<operator token>
+	@curl -s -X POST http://localhost:$(API_PORT)/api/v1/remediations/$(rem)/approve \
+	  -H "Authorization: Bearer $(token)" | python3 -m json.tool
+
+reject:        ## Reject: make reject rem=<id> token=<operator token> reason="not now"
+	@curl -s -X POST http://localhost:$(API_PORT)/api/v1/remediations/$(rem)/reject \
+	  -H "Authorization: Bearer $(token)" -H 'content-type: application/json' \
+	  -d '{"reason":"$(reason)"}' | python3 -m json.tool
+
+audit:         ## Audit log, optionally for one incident: make audit inc=INC-1
+	@curl -s "http://localhost:$(API_PORT)/api/v1/audit$(if $(inc),?incident=$(inc),)" | python3 -m json.tool

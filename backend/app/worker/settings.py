@@ -22,6 +22,8 @@ class WorkerSettings:
         jobs.clear_fault,
         # The agent enforces its own wall-clock budget; arq's timeout is the backstop.
         func(jobs.investigate, timeout=_settings.agent_timeout_s + 60, max_tries=1),
+        # At-most-once: an execution is never retried (a retry could act twice).
+        func(jobs.execute_remediation, timeout=30, max_tries=1),
     ]
     cron_jobs = [
         # unique=True: if a tick overruns its interval, the next one is skipped
@@ -40,6 +42,7 @@ class WorkerSettings:
             timeout=_settings.sim_tick_seconds * 2,
         ),
         cron(jobs.prune, minute={0, 15, 30, 45}, second=30, unique=True, timeout=120),
+        cron(jobs.remediation_housekeeping, second={7, 22, 37, 52}, unique=True, timeout=30),
     ]
     on_startup = jobs.startup
     on_shutdown = jobs.shutdown
